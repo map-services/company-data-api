@@ -2,6 +2,7 @@ package importer
 
 import (
 	"archive/zip"
+	"context"
 	"database/sql"
 	"fmt"
 	"log/slog"
@@ -26,10 +27,11 @@ func stripSICDescription(s string) string {
 	return s
 }
 
-
 type companyDataImporter struct {
-	batchSize int
-	db        *sql.DB
+	batchSize       int
+	maxRecords      int
+	recordsImported int
+	db              *sql.DB
 
 	// Reference data caches: value -> ID
 	companyCategories  map[string]int
@@ -37,11 +39,13 @@ type companyDataImporter struct {
 	accountsCategories map[string]int
 	countries          map[string]int
 	countryOrigins     map[string]int
+	refCachesLoaded    bool
 }
 
-func NewCompanyDataImporter(db *sql.DB) *companyDataImporter {
+func NewCompanyDataImporter(db *sql.DB, maxRecords int) *companyDataImporter {
 	return &companyDataImporter{
-		batchSize:          20000,
+		batchSize:          5000,
+		maxRecords:         maxRecords,
 		db:                 db,
 		companyCategories:  make(map[string]int),
 		companyStatuses:    make(map[string]int),
@@ -79,16 +83,31 @@ func (imp *companyDataImporter) prepopulateRefCaches() error {
 			}
 			t.cache[value] = id
 		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("failed to read %s: %w", t.table, err)
+		}
 		_ = rows.Close()
 	}
 	slog.Info("Pre-populated reference caches")
 	return nil
 }
 
+func (imp *companyDataImporter) ensureRefCaches() error {
+	if imp.refCachesLoaded {
+		return nil
+	}
+	if err := imp.prepopulateRefCaches(); err != nil {
+		return err
+	}
+	imp.refCachesLoaded = true
+	return nil
+}
+
 // getOrCreateRefID looks up or inserts a reference value and returns its ID.
-func (imp *companyDataImporter) getOrCreateRefID(tx *sql.Tx, cache map[string]int, table, column, value string) (int, error) {
+func (imp *companyDataImporter) getOrCreateRefID(tx *sql.Tx, cache map[string]int, table, column, value string) (any, error) {
 	if value == "" {
-		return 0, nil
+		return nil, nil
 	}
 	if id, ok := cache[value]; ok {
 		return id, nil
@@ -99,15 +118,15 @@ func (imp *companyDataImporter) getOrCreateRefID(tx *sql.Tx, cache map[string]in
 	if err == sql.ErrNoRows {
 		result, err := tx.Exec(fmt.Sprintf("INSERT INTO %s (%s) VALUES (?)", table, column), value)
 		if err != nil {
-			return 0, fmt.Errorf("failed to insert into %s: %w", table, err)
+			return nil, fmt.Errorf("failed to insert into %s: %w", table, err)
 		}
 		lastID, err := result.LastInsertId()
 		if err != nil {
-			return 0, fmt.Errorf("failed to get last insert ID from %s: %w", table, err)
+			return nil, fmt.Errorf("failed to get last insert ID from %s: %w", table, err)
 		}
 		id = int(lastID)
 	} else if err != nil {
-		return 0, fmt.Errorf("failed to query %s: %w", table, err)
+		return nil, fmt.Errorf("failed to query %s: %w", table, err)
 	}
 	cache[value] = id
 	return id, nil
@@ -116,20 +135,20 @@ func (imp *companyDataImporter) getOrCreateRefID(tx *sql.Tx, cache map[string]in
 // csvRow holds the raw CSV fields needed for import, avoiding the full CompanyData struct.
 type csvRow struct {
 	// Text fields (indices 0-12)
-	companyName        string // 0
-	companyNumber      string // 1
-	regAddressCareOf   string // 2
-	regAddressPOBox    string // 3
-	regAddressLine1    string // 4
-	regAddressLine2    string // 5
-	regAddressPostTown string // 6
-	regAddressCounty   string // 7
-	regAddressCountry  string // 8
-	regAddressPostCode string // 9
-	companyCategory       string // 10
-	companyStatus         string // 11
-	countryOfOrigin       string // 12
-	accountsAccCategory   string // 19
+	companyName         string // 0
+	companyNumber       string // 1
+	regAddressCareOf    string // 2
+	regAddressPOBox     string // 3
+	regAddressLine1     string // 4
+	regAddressLine2     string // 5
+	regAddressPostTown  string // 6
+	regAddressCounty    string // 7
+	regAddressCountry   string // 8
+	regAddressPostCode  string // 9
+	companyCategory     string // 10
+	companyStatus       string // 11
+	countryOfOrigin     string // 12
+	accountsAccCategory string // 19
 	// Dates (indices 13-14, 17-18, 20-21, 53-54)
 	dissolutionDate        *time.Time // 13
 	incorporationDate      *time.Time // 14
@@ -143,12 +162,12 @@ type csvRow struct {
 	accountsRefDay   int // 15
 	accountsRefMonth int // 16
 	// Numeric string fields (indices 22-25, 30-31)
-	mortgagesCharges     string // 22
-	mortgagesOutstanding string // 23
+	mortgagesCharges       string // 22
+	mortgagesOutstanding   string // 23
 	mortgagesPartSatisfied string // 24
-	mortgagesSatisfied   string // 25
-	lpGenPartners        string // 30
-	lpLimPartners        string // 31
+	mortgagesSatisfied     string // 25
+	lpGenPartners          string // 30
+	lpLimPartners          string // 31
 	// SIC codes (indices 26-29, stripped)
 	sicCode1 string // 26
 	sicCode2 string // 27
@@ -157,7 +176,7 @@ type csvRow struct {
 }
 
 func parseCSVRow(record []string) (*csvRow, error) {
-	if len(record) < 33 {
+	if len(record) < 55 {
 		return nil, fmt.Errorf("record has fewer fields than expected: %d", len(record))
 	}
 
@@ -185,39 +204,39 @@ func parseCSVRow(record []string) (*csvRow, error) {
 	}
 
 	row := &csvRow{
-		companyName:          record[0],
-		companyNumber:        record[1],
-		regAddressCareOf:     record[2],
-		regAddressPOBox:      record[3],
-		regAddressLine1:      record[4],
-		regAddressLine2:      record[5],
-		regAddressPostTown:   record[6],
-		regAddressCounty:     record[7],
-		regAddressCountry:    record[8],
-		regAddressPostCode:   record[9],
-		companyCategory:       record[10],
-		companyStatus:         record[11],
-		countryOfOrigin:       record[12],
-		accountsAccCategory:   record[19],
-		dissolutionDate:      parseDateField(13, "DissolutionDate"),
-		incorporationDate:    parseDateField(14, "IncorporationDate"),
-		accountsRefDay:       parseIntField(15, "AccountsAccountRefDay"),
-		accountsRefMonth:     parseIntField(16, "AccountsAccountRefMonth"),
-		accountsNextDueDate:  parseDateField(17, "AccountsNextDueDate"),
+		companyName:            record[0],
+		companyNumber:          record[1],
+		regAddressCareOf:       record[2],
+		regAddressPOBox:        record[3],
+		regAddressLine1:        record[4],
+		regAddressLine2:        record[5],
+		regAddressPostTown:     record[6],
+		regAddressCounty:       record[7],
+		regAddressCountry:      record[8],
+		regAddressPostCode:     record[9],
+		companyCategory:        record[10],
+		companyStatus:          record[11],
+		countryOfOrigin:        record[12],
+		accountsAccCategory:    record[19],
+		dissolutionDate:        parseDateField(13, "DissolutionDate"),
+		incorporationDate:      parseDateField(14, "IncorporationDate"),
+		accountsRefDay:         parseIntField(15, "AccountsAccountRefDay"),
+		accountsRefMonth:       parseIntField(16, "AccountsAccountRefMonth"),
+		accountsNextDueDate:    parseDateField(17, "AccountsNextDueDate"),
 		accountsLastMadeUpDate: parseDateField(18, "AccountsLastMadeUpDate"),
-		returnsNextDueDate:   parseDateField(20, "ReturnsNextDueDate"),
-		returnsLastMadeUpDate: parseDateField(21, "ReturnsLastMadeUpDate"),
-		mortgagesCharges:     record[22],
-		mortgagesOutstanding: record[23],
+		returnsNextDueDate:     parseDateField(20, "ReturnsNextDueDate"),
+		returnsLastMadeUpDate:  parseDateField(21, "ReturnsLastMadeUpDate"),
+		mortgagesCharges:       record[22],
+		mortgagesOutstanding:   record[23],
 		mortgagesPartSatisfied: record[24],
-		mortgagesSatisfied:   record[25],
-		sicCode1:             stripSICDescription(record[26]),
-		sicCode2:             stripSICDescription(record[27]),
-		sicCode3:             stripSICDescription(record[28]),
-		sicCode4:             stripSICDescription(record[29]),
-		lpGenPartners:        record[30],
-		lpLimPartners:        record[31],
-		confStmtNextDueDate:  parseDateField(53, "ConfStmtNextDueDate"),
+		mortgagesSatisfied:     record[25],
+		sicCode1:               stripSICDescription(record[26]),
+		sicCode2:               stripSICDescription(record[27]),
+		sicCode3:               stripSICDescription(record[28]),
+		sicCode4:               stripSICDescription(record[29]),
+		lpGenPartners:          record[30],
+		lpLimPartners:          record[31],
+		confStmtNextDueDate:    parseDateField(53, "ConfStmtNextDueDate"),
 		confStmtLastMadeUpDate: parseDateField(54, "ConfStmtLastMadeUpDate"),
 	}
 
@@ -313,6 +332,16 @@ func companyDataToTuple(companyData models.CompanyData) []any {
 }
 
 func (importer *companyDataImporter) Import(zipPath string, _ http.Header) error {
+	startedAt := logImportStart("company_data")
+	initialRecordsImported := importer.recordsImported
+	defer func() {
+		logImportCompletion("company_data", startedAt, importer.recordsImported-initialRecordsImported)
+	}()
+
+	if importer.maxRecords < 0 {
+		return fmt.Errorf("max records cannot be negative")
+	}
+
 	r, err := zip.OpenReader(zipPath)
 	if err != nil {
 		return fmt.Errorf("failed to open zip file: %w", err)
@@ -322,14 +351,37 @@ func (importer *companyDataImporter) Import(zipPath string, _ http.Header) error
 			slog.Error("error closing zip file", "error", err)
 		}
 	}()
+	if err := importer.ensureRefCaches(); err != nil {
+		return fmt.Errorf("failed to preload reference caches: %w", err)
+	}
+
+	indexDropped := false
+	defer func() {
+		if indexDropped {
+			if _, err := importer.db.Exec(internal.CompanyDataPostcodeIndexSQL); err != nil {
+				slog.Error("failed to restore company postcode index", "error", err)
+			}
+		}
+	}()
+	if _, err := importer.db.Exec(internal.DropCompanyDataPostcodeIndexSQL); err != nil {
+		return fmt.Errorf("failed to drop company postcode index: %w", err)
+	}
+	indexDropped = true
 
 	for _, f := range r.File {
+		if importer.maxRecords > 0 && importer.recordsImported >= importer.maxRecords {
+			break
+		}
 		if err := importer.processCSV(f); err != nil {
 			return fmt.Errorf("failed to process CSV data: %w", err)
 		}
 	}
 
 	slog.Info("Import completed successfully!")
+	if _, err = importer.db.Exec(internal.CompanyDataPostcodeIndexSQL); err != nil {
+		return fmt.Errorf("failed to restore company postcode index: %w", err)
+	}
+	indexDropped = false
 	slog.Info("Analyzing \"company_data\" table")
 	if _, err = importer.db.Exec("ANALYZE company_data"); err != nil {
 		return fmt.Errorf("failed to analyze \"company_data\" table: %w", err)
@@ -339,6 +391,9 @@ func (importer *companyDataImporter) Import(zipPath string, _ http.Header) error
 
 func (importer *companyDataImporter) processCSV(f *zip.File) error {
 	startTime := time.Now()
+	if err := importer.ensureRefCaches(); err != nil {
+		return fmt.Errorf("failed to preload reference caches: %w", err)
+	}
 
 	r, err := f.Open()
 	if err != nil {
@@ -350,57 +405,93 @@ func (importer *companyDataImporter) processCSV(f *zip.File) error {
 		}
 	}()
 
-	// Pre-populate reference caches to avoid per-row DB lookups
-	if err := importer.prepopulateRefCaches(); err != nil {
-		return fmt.Errorf("failed to pre-populate reference caches: %w", err)
+	remainingRecords := 0
+	if importer.maxRecords > 0 {
+		remainingRecords = importer.maxRecords - importer.recordsImported
+		if remainingRecords <= 0 {
+			return nil
+		}
 	}
 
-	// Parse CSV directly to csvRow, skipping the models.CompanyData struct
-	batch := make([]*csvRow, 0, importer.batchSize)
-	lineNum := 0
+	type companyDataBatch struct {
+		records     []models.CompanyData
+		lastLineNum int
+		err         error
+	}
 
-	for result := range internal.ParseCSV(r, true, func(record []string, headers []string) (*csvRow, error) {
-		return parseCSVRow(record)
-	}) {
-		lineNum = result.LineNum
-		if result.Error != nil {
-			return fmt.Errorf("error parsing line %d: %w", lineNum, result.Error)
-		}
+	ctx, cancel := context.WithCancel(context.Background())
+	batches := make(chan companyDataBatch, 3)
+	producerDone := make(chan struct{})
+	go func() {
+		defer close(producerDone)
+		defer close(batches)
 
-		batch = append(batch, result.Value)
-
-		if len(batch) >= importer.batchSize {
-			if err := importer.insertBatch(batch, lineNum); err != nil {
-				return fmt.Errorf("failed to insert company data batch at line %d: %w", lineNum, err)
+		batch := make([]models.CompanyData, 0, importer.batchSize)
+		parsedRecords := 0
+		lineNum := 0
+		sendBatch := func(records []models.CompanyData, lastLineNum int) bool {
+			select {
+			case batches <- companyDataBatch{records: records, lastLineNum: lastLineNum}:
+				return true
+			case <-ctx.Done():
+				return false
 			}
-			batch = batch[:0]
 		}
+
+		for result := range internal.ParseCSV(r, true, fromCompanyDataCSV) {
+			if ctx.Err() != nil {
+				return
+			}
+			lineNum = result.LineNum
+			if result.Error != nil {
+				select {
+				case batches <- companyDataBatch{lastLineNum: lineNum, err: result.Error}:
+				case <-ctx.Done():
+				}
+				return
+			}
+
+			batch = append(batch, *result.Value)
+			parsedRecords++
+			limitReached := remainingRecords > 0 && parsedRecords >= remainingRecords
+			if len(batch) >= importer.batchSize || limitReached {
+				if !sendBatch(batch, lineNum) {
+					return
+				}
+				if limitReached {
+					return
+				}
+				batch = make([]models.CompanyData, 0, importer.batchSize)
+			}
+		}
+
+		if len(batch) > 0 {
+			sendBatch(batch, lineNum)
+		}
+	}()
+	defer func() {
+		cancel()
+		<-producerDone
+	}()
+
+	recordsProcessed := 0
+	for batch := range batches {
+		if batch.err != nil {
+			return fmt.Errorf("error parsing line %d: %w", batch.lastLineNum, batch.err)
+		}
+		if err := importer.insertBatch(batch.records, batch.lastLineNum); err != nil {
+			cancel()
+			return fmt.Errorf("failed to insert company data batch at line %d: %w", batch.lastLineNum, err)
+		}
+		importer.recordsImported += len(batch.records)
+		recordsProcessed += len(batch.records)
 	}
 
-	if len(batch) > 0 {
-		if err := importer.insertBatch(batch, lineNum); err != nil {
-			return fmt.Errorf("failed to insert final company data batch at line %d: %w", lineNum, err)
-		}
-	}
-
-	importer.logElapsed(startTime, lineNum)
+	importer.logElapsed(startTime, recordsProcessed)
 	return nil
 }
 
-const insertCompanyDataSQL = `INSERT OR REPLACE INTO company_data (
-	company_name, company_number, reg_address_care_of, reg_address_po_box,
-	reg_address_address_line_1, reg_address_address_line_2, reg_address_post_town,
-	reg_address_county, reg_address_country, reg_address_post_code,
-	company_category, company_status, country_of_origin, dissolution_date, incorporation_date,
-	accounts_account_ref_day, accounts_account_ref_month, accounts_next_due_date,
-	accounts_last_made_up_date, accounts_account_category, returns_next_due_date, returns_last_made_up_date,
-	mortgages_num_charges, mortgages_num_outstanding, mortgages_num_part_satisfied,
-	mortgages_num_satisfied, sic_code_1, sic_code_2, sic_code_3, sic_code_4,
-	limited_partnerships_num_gen_partners, limited_partnerships_num_lim_partners,
-	conf_stmt_next_due_date, conf_stmt_last_made_up_date
-) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
-
-func (importer *companyDataImporter) insertBatch(batch []*csvRow, lastLineNum int) error {
+func (importer *companyDataImporter) insertBatch(batch []models.CompanyData, lastLineNum int) (err error) {
 	if len(batch) == 0 {
 		return nil
 	}
@@ -417,50 +508,83 @@ func (importer *companyDataImporter) insertBatch(batch []*csvRow, lastLineNum in
 		}
 	}()
 
-	stmt, err := tx.Prepare(insertCompanyDataSQL)
+	stmt, err := tx.Prepare(internal.InsertCompanyDataSQL)
 	if err != nil {
 		return fmt.Errorf("failed to prepare statement: %w", err)
 	}
-	defer func() { _ = stmt.Close() }()
+	defer func() {
+		if err := stmt.Close(); err != nil {
+			slog.Error("failed to close statement", "error", err)
+		}
+	}()
 
-	for _, row := range batch {
-		catID, err := importer.getOrCreateRefID(tx, importer.companyCategories, "company_categories", "code", row.companyCategory)
+	for _, cd := range batch {
+		catID, err := importer.getOrCreateRefID(tx, importer.companyCategories, "company_categories", "code", cd.CompanyCategory)
 		if err != nil {
 			return err
 		}
-		statID, err := importer.getOrCreateRefID(tx, importer.companyStatuses, "company_statuses", "code", row.companyStatus)
+		statID, err := importer.getOrCreateRefID(tx, importer.companyStatuses, "company_statuses", "code", cd.CompanyStatus)
 		if err != nil {
 			return err
 		}
-		countryOriginID, err := importer.getOrCreateRefID(tx, importer.countryOrigins, "country_origins", "name", row.countryOfOrigin)
+		countryOriginID, err := importer.getOrCreateRefID(tx, importer.countryOrigins, "country_origins", "name", cd.CountryOfOrigin)
 		if err != nil {
 			return err
 		}
-		accCatID, err := importer.getOrCreateRefID(tx, importer.accountsCategories, "accounts_categories", "code", row.accountsAccCategory)
+		accCatID, err := importer.getOrCreateRefID(tx, importer.accountsCategories, "accounts_categories", "code", cd.AccountsAccountCategory)
 		if err != nil {
 			return err
 		}
-		countryID, err := importer.getOrCreateRefID(tx, importer.countries, "countries", "name", row.regAddressCountry)
+		countryID, err := importer.getOrCreateRefID(tx, importer.countries, "countries", "name", cd.RegAddressCountry)
 		if err != nil {
 			return err
 		}
 
-		_, err = stmt.Exec(
-			row.companyName, row.companyNumber, row.regAddressCareOf, row.regAddressPOBox,
-			row.regAddressLine1, row.regAddressLine2, row.regAddressPostTown,
-			row.regAddressCounty, countryID, row.regAddressPostCode,
-			catID, statID, countryOriginID,
-			row.dissolutionDate, row.incorporationDate,
-			row.accountsRefDay, row.accountsRefMonth,
-			row.accountsNextDueDate, row.accountsLastMadeUpDate,
+		mortgagesCharges := parseNullableInt(cd.MortgagesNumCharges)
+		mortgagesOutstanding := parseNullableInt(cd.MortgagesNumOutstanding)
+		mortgagesPartSatisfied := parseNullableInt(cd.MortgagesNumPartSatisfied)
+		mortgagesSatisfied := parseNullableInt(cd.MortgagesNumSatisfied)
+		lpGenPartners := parseNullableInt(cd.LimitedPartnershipsNumGenPartners)
+		lpLimPartners := parseNullableInt(cd.LimitedPartnershipsNumLimPartners)
+
+		tuple := []any{
+			cd.CompanyName,
+			cd.CompanyNumber,
+			cd.RegAddressCareOf,
+			cd.RegAddressPOBox,
+			cd.RegAddressAddressLine1,
+			cd.RegAddressAddressLine2,
+			cd.RegAddressPostTown,
+			cd.RegAddressCounty,
+			countryID,
+			cd.RegAddressPostCode,
+			catID,
+			statID,
+			countryOriginID,
+			cd.DissolutionDate,
+			cd.IncorporationDate,
+			cd.AccountsAccountRefDay,
+			cd.AccountsAccountRefMonth,
+			cd.AccountsNextDueDate,
+			cd.AccountsLastMadeUpDate,
 			accCatID,
-			row.returnsNextDueDate, row.returnsLastMadeUpDate,
-			parseNullableInt(row.mortgagesCharges), parseNullableInt(row.mortgagesOutstanding),
-			parseNullableInt(row.mortgagesPartSatisfied), parseNullableInt(row.mortgagesSatisfied),
-			row.sicCode1, row.sicCode2, row.sicCode3, row.sicCode4,
-			parseNullableInt(row.lpGenPartners), parseNullableInt(row.lpLimPartners),
-			row.confStmtNextDueDate, row.confStmtLastMadeUpDate,
-		)
+			cd.ReturnsNextDueDate,
+			cd.ReturnsLastMadeUpDate,
+			mortgagesCharges,
+			mortgagesOutstanding,
+			mortgagesPartSatisfied,
+			mortgagesSatisfied,
+			cd.SICCode1,
+			cd.SICCode2,
+			cd.SICCode3,
+			cd.SICCode4,
+			lpGenPartners,
+			lpLimPartners,
+			cd.ConfStmtNextDueDate,
+			cd.ConfStmtLastMadeUpDate,
+		}
+
+		_, err = stmt.Exec(tuple...)
 		if err != nil {
 			return fmt.Errorf("failed to execute row insert: %w", err)
 		}

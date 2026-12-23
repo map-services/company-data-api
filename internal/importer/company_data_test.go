@@ -6,13 +6,17 @@ import (
 	"encoding/csv"
 	"fmt"
 	"net/http"
+	"regexp"
 
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/map-services/company-data-api/internal"
 	"github.com/map-services/company-data-api/internal/models"
+	_ "github.com/mattn/go-sqlite3"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -270,11 +274,25 @@ func createTestZip(t *testing.T, numRecords int) string {
 	return tempFile.Name()
 }
 
+func expectCompanyDataInsert(mock sqlmock.Sqlmock) {
+	mock.ExpectExec(internal.InsertCompanyDataSQL).
+		WithArgs(sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(),
+			sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(),
+			sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(),
+			sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(),
+			sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(),
+			sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(),
+			sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(),
+			sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(),
+			sqlmock.AnyArg(), sqlmock.AnyArg(),
+		).WillReturnResult(sqlmock.NewResult(1, 1))
+}
+
 func TestImportCompanyData(t *testing.T) {
 	db, mock, err := sqlmock.New()
 	assert.NoError(t, err)
 
-	companyData := NewCompanyDataImporter(db)
+	companyData := NewCompanyDataImporter(db, 0)
 
 	zipPath := createTestZip(t, 1) // Create a zip with 1 record
 	defer func() {
@@ -288,6 +306,8 @@ func TestImportCompanyData(t *testing.T) {
 	mock.ExpectQuery("SELECT id, name FROM countries").WillReturnRows(sqlmock.NewRows([]string{"id", "name"}))
 	mock.ExpectQuery("SELECT id, name FROM country_origins").WillReturnRows(sqlmock.NewRows([]string{"id", "name"}))
 
+	mock.ExpectExec(internal.DropCompanyDataPostcodeIndexSQL).
+		WillReturnResult(sqlmock.NewResult(0, 0))
 	mock.ExpectBegin()
 
 	// Prepared statement insert (Prepare happens before reference lookups)
@@ -316,6 +336,8 @@ func TestImportCompanyData(t *testing.T) {
 	mock.ExpectExec("INSERT OR REPLACE INTO company_data").
 		WillReturnResult(sqlmock.NewResult(1, 1))
 	mock.ExpectCommit()
+	mock.ExpectExec(regexp.QuoteMeta(internal.CompanyDataPostcodeIndexSQL)).
+		WillReturnResult(sqlmock.NewResult(0, 0))
 	mock.ExpectExec("ANALYZE company_data").
 		WillReturnResult(sqlmock.NewResult(1, 1))
 	err = companyData.Import(zipPath, http.Header{})
@@ -323,11 +345,62 @@ func TestImportCompanyData(t *testing.T) {
 	assert.NoError(t, mock.ExpectationsWereMet())
 }
 
+func TestImportCompanyDataMaxRecords(t *testing.T) {
+	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherEqual))
+	assert.NoError(t, err)
+
+	companyData := NewCompanyDataImporter(db, 2)
+	zipPath := createTestZip(t, 3)
+	defer func() {
+		assert.NoError(t, os.Remove(zipPath))
+	}()
+
+	mock.ExpectQuery("SELECT id, code FROM company_categories").WillReturnRows(sqlmock.NewRows([]string{"id", "code"}))
+	mock.ExpectQuery("SELECT id, code FROM company_statuses").WillReturnRows(sqlmock.NewRows([]string{"id", "code"}))
+	mock.ExpectQuery("SELECT id, code FROM accounts_categories").WillReturnRows(sqlmock.NewRows([]string{"id", "code"}))
+	mock.ExpectQuery("SELECT id, name FROM countries").WillReturnRows(sqlmock.NewRows([]string{"id", "name"}))
+	mock.ExpectQuery("SELECT id, name FROM country_origins").WillReturnRows(sqlmock.NewRows([]string{"id", "name"}))
+
+	mock.ExpectExec(internal.DropCompanyDataPostcodeIndexSQL).WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectBegin()
+	mock.ExpectPrepare(internal.InsertCompanyDataSQL)
+	mock.ExpectQuery("SELECT id FROM company_categories WHERE code = ?").
+		WithArgs("category").WillReturnError(sql.ErrNoRows)
+	mock.ExpectExec("INSERT INTO company_categories (code) VALUES (?)").
+		WithArgs("category").WillReturnResult(sqlmock.NewResult(1, 1))
+	mock.ExpectQuery("SELECT id FROM company_statuses WHERE code = ?").
+		WithArgs("status").WillReturnError(sql.ErrNoRows)
+	mock.ExpectExec("INSERT INTO company_statuses (code) VALUES (?)").
+		WithArgs("status").WillReturnResult(sqlmock.NewResult(1, 1))
+	mock.ExpectQuery("SELECT id FROM country_origins WHERE name = ?").
+		WithArgs("origin").WillReturnError(sql.ErrNoRows)
+	mock.ExpectExec("INSERT INTO country_origins (name) VALUES (?)").
+		WithArgs("origin").WillReturnResult(sqlmock.NewResult(1, 1))
+	mock.ExpectQuery("SELECT id FROM accounts_categories WHERE code = ?").
+		WithArgs("category").WillReturnError(sql.ErrNoRows)
+	mock.ExpectExec("INSERT INTO accounts_categories (code) VALUES (?)").
+		WithArgs("category").WillReturnResult(sqlmock.NewResult(1, 1))
+	mock.ExpectQuery("SELECT id FROM countries WHERE name = ?").
+		WithArgs("country").WillReturnError(sql.ErrNoRows)
+	mock.ExpectExec("INSERT INTO countries (name) VALUES (?)").
+		WithArgs("country").WillReturnResult(sqlmock.NewResult(1, 1))
+	expectCompanyDataInsert(mock)
+	expectCompanyDataInsert(mock)
+	mock.ExpectCommit()
+	mock.ExpectExec(internal.CompanyDataPostcodeIndexSQL).WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectExec("ANALYZE company_data").WillReturnResult(sqlmock.NewResult(1, 1))
+
+	err = companyData.Import(zipPath, http.Header{})
+	assert.NoError(t, err)
+	assert.Equal(t, 2, companyData.recordsImported)
+	assert.NoError(t, mock.ExpectationsWereMet())
+}
+
 func TestProcessCompanyDataCSV(t *testing.T) {
 	db, mock, err := sqlmock.New()
 	assert.NoError(t, err)
 
-	companyData := NewCompanyDataImporter(db)
+	companyData := NewCompanyDataImporter(db, 0)
 
 	zipPath := createTestZip(t, 1) // Create a zip with 1 record
 	defer func() {
@@ -383,7 +456,7 @@ func TestProcessCompanyDataCSVBatching(t *testing.T) {
 	db, mock, err := sqlmock.New()
 	assert.NoError(t, err)
 
-	companyData := NewCompanyDataImporter(db)
+	companyData := NewCompanyDataImporter(db, 0)
 
 	// Use a small batch size for testing
 	companyData.batchSize = 2
@@ -430,14 +503,14 @@ func TestInsertCompanyDataBatchRollbackOnError(t *testing.T) {
 	db, mock, err := sqlmock.New()
 	assert.NoError(t, err)
 
-	companyData := NewCompanyDataImporter(db)
+	companyData := NewCompanyDataImporter(db, 0)
 
-	// Prepare a batch of csvRow with non-empty reference fields
-	batch := []*csvRow{
-		{companyNumber: "1", companyName: "Company One", companyCategory: "cat", companyStatus: "stat",
-			countryOfOrigin: "UK", accountsAccCategory: "acc", regAddressCountry: "GB"},
-		{companyNumber: "2", companyName: "Company Two", companyCategory: "cat", companyStatus: "stat",
-			countryOfOrigin: "UK", accountsAccCategory: "acc", regAddressCountry: "GB"},
+	// Prepare a batch of company data with non-empty reference fields
+	batch := []models.CompanyData{
+		{CompanyNumber: "1", CompanyName: "Company One", CompanyCategory: "cat", CompanyStatus: "stat",
+			CountryOfOrigin: "UK", AccountsAccountCategory: "acc", RegAddressCountry: "GB"},
+		{CompanyNumber: "2", CompanyName: "Company Two", CompanyCategory: "cat", CompanyStatus: "stat",
+			CountryOfOrigin: "UK", AccountsAccountCategory: "acc", RegAddressCountry: "GB"},
 	}
 
 	mock.ExpectBegin()
@@ -474,4 +547,87 @@ func TestInsertCompanyDataBatchRollbackOnError(t *testing.T) {
 
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "failed to execute row insert: mock insert error")
+}
+
+func TestInsertCompanyDataDuplicateUsesLastRow(t *testing.T) {
+	db, err := internal.ConnectForImport(filepath.Join(t.TempDir(), "duplicate.db"))
+	assert.NoError(t, err)
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Errorf("failed to close test database: %v", err)
+		}
+	})
+
+	incorporationDate := time.Date(2020, time.January, 1, 0, 0, 0, 0, time.UTC)
+	first := models.CompanyData{
+		CompanyName:             "First name",
+		CompanyNumber:           "00000001",
+		RegAddressAddressLine1:  "1 High Street",
+		RegAddressPostTown:      "London",
+		RegAddressPostCode:      "AB1 2CD",
+		CompanyCategory:         "private limited company",
+		CompanyStatus:           "active",
+		IncorporationDate:       &incorporationDate,
+		AccountsAccountRefDay:   1,
+		AccountsAccountRefMonth: 1,
+		SICCode1:                "01110",
+	}
+	last := first
+	last.CompanyName = "Last name"
+
+	importer := NewCompanyDataImporter(db, 0)
+	err = importer.insertBatch([]models.CompanyData{first, last}, 2)
+	assert.NoError(t, err)
+
+	var companyName string
+	err = db.QueryRow("SELECT company_name FROM company_data WHERE company_number = ?", first.CompanyNumber).Scan(&companyName)
+	assert.NoError(t, err)
+	assert.Equal(t, "Last name", companyName)
+}
+
+func TestInsertCompanyDataEmptyReferencesBecomeNull(t *testing.T) {
+	db, err := internal.ConnectForImport(filepath.Join(t.TempDir(), "empty-refs.db"))
+	assert.NoError(t, err)
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Errorf("failed to close test database: %v", err)
+		}
+	})
+
+	incorporationDate := time.Date(2020, time.January, 1, 0, 0, 0, 0, time.UTC)
+	company := models.CompanyData{
+		CompanyName:             "Missing optional references",
+		CompanyNumber:           "00000002",
+		RegAddressAddressLine1:  "1 High Street",
+		RegAddressPostTown:      "London",
+		RegAddressPostCode:      "AB1 2CD",
+		CompanyCategory:         "private limited company",
+		CompanyStatus:           "active",
+		IncorporationDate:       &incorporationDate,
+		AccountsAccountRefDay:   1,
+		AccountsAccountRefMonth: 1,
+		SICCode1:                "01110",
+	}
+	importer := NewCompanyDataImporter(db, 0)
+	assert.NoError(t, importer.insertBatch([]models.CompanyData{company}, 1))
+
+	var regAddressCountry, countryOfOrigin, accountsCategory sql.NullInt64
+	err = db.QueryRow(`SELECT reg_address_country, country_of_origin, accounts_account_category
+		FROM company_data WHERE company_number = ?`, company.CompanyNumber).
+		Scan(&regAddressCountry, &countryOfOrigin, &accountsCategory)
+	assert.NoError(t, err)
+	assert.False(t, regAddressCountry.Valid)
+	assert.False(t, countryOfOrigin.Valid)
+	assert.False(t, accountsCategory.Valid)
+
+	company.CompanyNumber = "00000003"
+	company.CompanyCategory = ""
+	err = importer.insertBatch([]models.CompanyData{company}, 2)
+	assert.ErrorContains(t, err, "NOT NULL constraint failed: company_data.company_category")
+
+	company.CompanyNumber = "00000004"
+	company.CompanyCategory = "private limited company"
+	company.CompanyStatus = ""
+	err = importer.insertBatch([]models.CompanyData{company}, 3)
+	assert.ErrorContains(t, err, "NOT NULL constraint failed: company_data.company_status")
 }
