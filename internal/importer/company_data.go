@@ -27,18 +27,6 @@ func stripSICDescription(s string) string {
 	return s
 }
 
-// parseNullableInt returns a pointer to int for non-empty strings, or nil for empty strings.
-func parseNullableInt(s string) *int {
-	if s == "" {
-		return nil
-	}
-	n, err := strconv.Atoi(s)
-	if err != nil {
-		return nil
-	}
-	return &n
-}
-
 type companyDataImporter struct {
 	batchSize       int
 	maxRecords      int
@@ -51,6 +39,7 @@ type companyDataImporter struct {
 	accountsCategories map[string]int
 	countries          map[string]int
 	countryOrigins     map[string]int
+	refCachesLoaded    bool
 }
 
 func NewCompanyDataImporter(db *sql.DB, maxRecords int) *companyDataImporter {
@@ -64,6 +53,55 @@ func NewCompanyDataImporter(db *sql.DB, maxRecords int) *companyDataImporter {
 		countries:          make(map[string]int),
 		countryOrigins:     make(map[string]int),
 	}
+}
+
+// prepopulateRefCaches loads all existing reference table IDs into memory before import.
+func (imp *companyDataImporter) prepopulateRefCaches() error {
+	tables := []struct {
+		cache  map[string]int
+		table  string
+		column string
+	}{
+		{imp.companyCategories, "company_categories", "code"},
+		{imp.companyStatuses, "company_statuses", "code"},
+		{imp.accountsCategories, "accounts_categories", "code"},
+		{imp.countries, "countries", "name"},
+		{imp.countryOrigins, "country_origins", "name"},
+	}
+
+	for _, t := range tables {
+		rows, err := imp.db.Query(fmt.Sprintf("SELECT id, %s FROM %s", t.column, t.table))
+		if err != nil {
+			return fmt.Errorf("failed to query %s: %w", t.table, err)
+		}
+		for rows.Next() {
+			var id int
+			var value string
+			if err := rows.Scan(&id, &value); err != nil {
+				_ = rows.Close()
+				return fmt.Errorf("failed to scan %s: %w", t.table, err)
+			}
+			t.cache[value] = id
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("failed to read %s: %w", t.table, err)
+		}
+		_ = rows.Close()
+	}
+	slog.Info("Pre-populated reference caches")
+	return nil
+}
+
+func (imp *companyDataImporter) ensureRefCaches() error {
+	if imp.refCachesLoaded {
+		return nil
+	}
+	if err := imp.prepopulateRefCaches(); err != nil {
+		return err
+	}
+	imp.refCachesLoaded = true
+	return nil
 }
 
 // getOrCreateRefID looks up or inserts a reference value and returns its ID.
@@ -94,8 +132,51 @@ func (imp *companyDataImporter) getOrCreateRefID(tx *sql.Tx, cache map[string]in
 	return id, nil
 }
 
-func fromCompanyDataCSV(record []string, headers []string) (*models.CompanyData, error) {
-	if len(record) < 33 {
+// csvRow holds the raw CSV fields needed for import, avoiding the full CompanyData struct.
+type csvRow struct {
+	// Text fields (indices 0-12)
+	companyName         string // 0
+	companyNumber       string // 1
+	regAddressCareOf    string // 2
+	regAddressPOBox     string // 3
+	regAddressLine1     string // 4
+	regAddressLine2     string // 5
+	regAddressPostTown  string // 6
+	regAddressCounty    string // 7
+	regAddressCountry   string // 8
+	regAddressPostCode  string // 9
+	companyCategory     string // 10
+	companyStatus       string // 11
+	countryOfOrigin     string // 12
+	accountsAccCategory string // 19
+	// Dates (indices 13-14, 17-18, 20-21, 53-54)
+	dissolutionDate        *time.Time // 13
+	incorporationDate      *time.Time // 14
+	accountsNextDueDate    *time.Time // 17
+	accountsLastMadeUpDate *time.Time // 18
+	returnsNextDueDate     *time.Time // 20
+	returnsLastMadeUpDate  *time.Time // 21
+	confStmtNextDueDate    *time.Time // 53
+	confStmtLastMadeUpDate *time.Time // 54
+	// Int fields (indices 15-16)
+	accountsRefDay   int // 15
+	accountsRefMonth int // 16
+	// Numeric string fields (indices 22-25, 30-31)
+	mortgagesCharges       string // 22
+	mortgagesOutstanding   string // 23
+	mortgagesPartSatisfied string // 24
+	mortgagesSatisfied     string // 25
+	lpGenPartners          string // 30
+	lpLimPartners          string // 31
+	// SIC codes (indices 26-29, stripped)
+	sicCode1 string // 26
+	sicCode2 string // 27
+	sicCode3 string // 28
+	sicCode4 string // 29
+}
+
+func parseCSVRow(record []string) (*csvRow, error) {
+	if len(record) < 55 {
 		return nil, fmt.Errorf("record has fewer fields than expected: %d", len(record))
 	}
 
@@ -104,10 +185,9 @@ func fromCompanyDataCSV(record []string, headers []string) (*models.CompanyData,
 		if err != nil {
 			return nil
 		}
-		var date *time.Time
-		date, err = parseDate(record[index])
-		if err != nil {
-			err = fmt.Errorf("invalid %s: %w", fieldName, err)
+		date, parseErr := parseDate(record[index])
+		if parseErr != nil {
+			err = fmt.Errorf("invalid %s: %w", fieldName, parseErr)
 		}
 		return date
 	}
@@ -116,56 +196,100 @@ func fromCompanyDataCSV(record []string, headers []string) (*models.CompanyData,
 		if err != nil {
 			return 0
 		}
-		var val int
-		val, err = parseInt(record[index])
-		if err != nil {
-			err = fmt.Errorf("invalid %s: %w", fieldName, err)
+		val, parseErr := parseInt(record[index])
+		if parseErr != nil {
+			err = fmt.Errorf("invalid %s: %w", fieldName, parseErr)
 		}
 		return val
 	}
 
-	company := models.CompanyData{
-		CompanyName:                       record[0],
-		CompanyNumber:                     record[1],
-		RegAddressCareOf:                  record[2],
-		RegAddressPOBox:                   record[3],
-		RegAddressAddressLine1:            record[4],
-		RegAddressAddressLine2:            record[5],
-		RegAddressPostTown:                record[6],
-		RegAddressCounty:                  record[7],
-		RegAddressCountry:                 record[8],
-		RegAddressPostCode:                record[9],
-		CompanyCategory:                   record[10],
-		CompanyStatus:                     record[11],
-		CountryOfOrigin:                   record[12],
-		DissolutionDate:                   parseDateField(13, "DissolutionDate"),
-		IncorporationDate:                 parseDateField(14, "IncorporationDate"),
-		AccountsAccountRefDay:             parseIntField(15, "AccountsAccountRefDay"),
-		AccountsAccountRefMonth:           parseIntField(16, "AccountsAccountRefMonth"),
-		AccountsNextDueDate:               parseDateField(17, "AccountsNextDueDate"),
-		AccountsLastMadeUpDate:            parseDateField(18, "AccountsLastMadeUpDate"),
-		AccountsAccountCategory:           record[19],
-		ReturnsNextDueDate:                parseDateField(20, "ReturnsNextDueDate"),
-		ReturnsLastMadeUpDate:             parseDateField(21, "ReturnsLastMadeUpDate"),
-		MortgagesNumCharges:               record[22],
-		MortgagesNumOutstanding:           record[23],
-		MortgagesNumPartSatisfied:         record[24],
-		MortgagesNumSatisfied:             record[25],
-		SICCode1:                          stripSICDescription(record[26]),
-		SICCode2:                          stripSICDescription(record[27]),
-		SICCode3:                          stripSICDescription(record[28]),
-		SICCode4:                          stripSICDescription(record[29]),
-		LimitedPartnershipsNumGenPartners: record[30],
-		LimitedPartnershipsNumLimPartners: record[31],
-		ConfStmtNextDueDate:               parseDateField(53, "ConfStmtNextDueDate"),
-		ConfStmtLastMadeUpDate:            parseDateField(54, "ConfStmtLastMadeUpDate"),
+	row := &csvRow{
+		companyName:            record[0],
+		companyNumber:          record[1],
+		regAddressCareOf:       record[2],
+		regAddressPOBox:        record[3],
+		regAddressLine1:        record[4],
+		regAddressLine2:        record[5],
+		regAddressPostTown:     record[6],
+		regAddressCounty:       record[7],
+		regAddressCountry:      record[8],
+		regAddressPostCode:     record[9],
+		companyCategory:        record[10],
+		companyStatus:          record[11],
+		countryOfOrigin:        record[12],
+		accountsAccCategory:    record[19],
+		dissolutionDate:        parseDateField(13, "DissolutionDate"),
+		incorporationDate:      parseDateField(14, "IncorporationDate"),
+		accountsRefDay:         parseIntField(15, "AccountsAccountRefDay"),
+		accountsRefMonth:       parseIntField(16, "AccountsAccountRefMonth"),
+		accountsNextDueDate:    parseDateField(17, "AccountsNextDueDate"),
+		accountsLastMadeUpDate: parseDateField(18, "AccountsLastMadeUpDate"),
+		returnsNextDueDate:     parseDateField(20, "ReturnsNextDueDate"),
+		returnsLastMadeUpDate:  parseDateField(21, "ReturnsLastMadeUpDate"),
+		mortgagesCharges:       record[22],
+		mortgagesOutstanding:   record[23],
+		mortgagesPartSatisfied: record[24],
+		mortgagesSatisfied:     record[25],
+		sicCode1:               stripSICDescription(record[26]),
+		sicCode2:               stripSICDescription(record[27]),
+		sicCode3:               stripSICDescription(record[28]),
+		sicCode4:               stripSICDescription(record[29]),
+		lpGenPartners:          record[30],
+		lpLimPartners:          record[31],
+		confStmtNextDueDate:    parseDateField(53, "ConfStmtNextDueDate"),
+		confStmtLastMadeUpDate: parseDateField(54, "ConfStmtLastMadeUpDate"),
 	}
 
 	if err != nil {
 		return nil, err
 	}
 
-	return &company, nil
+	return row, nil
+}
+
+func fromCompanyDataCSV(record []string, headers []string) (*models.CompanyData, error) {
+	row, err := parseCSVRow(record)
+	if err != nil {
+		return nil, err
+	}
+
+	company := &models.CompanyData{
+		CompanyName:                       row.companyName,
+		CompanyNumber:                     row.companyNumber,
+		RegAddressCareOf:                  row.regAddressCareOf,
+		RegAddressPOBox:                   row.regAddressPOBox,
+		RegAddressAddressLine1:            row.regAddressLine1,
+		RegAddressAddressLine2:            row.regAddressLine2,
+		RegAddressPostTown:                row.regAddressPostTown,
+		RegAddressCounty:                  row.regAddressCounty,
+		RegAddressCountry:                 row.regAddressCountry,
+		RegAddressPostCode:                row.regAddressPostCode,
+		CompanyCategory:                   row.companyCategory,
+		CompanyStatus:                     row.companyStatus,
+		CountryOfOrigin:                   row.countryOfOrigin,
+		DissolutionDate:                   row.dissolutionDate,
+		IncorporationDate:                 row.incorporationDate,
+		AccountsAccountRefDay:             row.accountsRefDay,
+		AccountsAccountRefMonth:           row.accountsRefMonth,
+		AccountsNextDueDate:               row.accountsNextDueDate,
+		AccountsLastMadeUpDate:            row.accountsLastMadeUpDate,
+		AccountsAccountCategory:           row.accountsAccCategory,
+		ReturnsNextDueDate:                row.returnsNextDueDate,
+		ReturnsLastMadeUpDate:             row.returnsLastMadeUpDate,
+		MortgagesNumCharges:               row.mortgagesCharges,
+		MortgagesNumOutstanding:           row.mortgagesOutstanding,
+		MortgagesNumPartSatisfied:         row.mortgagesPartSatisfied,
+		MortgagesNumSatisfied:             row.mortgagesSatisfied,
+		SICCode1:                          row.sicCode1,
+		SICCode2:                          row.sicCode2,
+		SICCode3:                          row.sicCode3,
+		SICCode4:                          row.sicCode4,
+		LimitedPartnershipsNumGenPartners: row.lpGenPartners,
+		LimitedPartnershipsNumLimPartners: row.lpLimPartners,
+		ConfStmtNextDueDate:               row.confStmtNextDueDate,
+		ConfStmtLastMadeUpDate:            row.confStmtLastMadeUpDate,
+	}
+	return company, nil
 }
 
 func companyDataToTuple(companyData models.CompanyData) []any {
@@ -227,6 +351,9 @@ func (importer *companyDataImporter) Import(zipPath string, _ http.Header) error
 			slog.Error("error closing zip file", "error", err)
 		}
 	}()
+	if err := importer.ensureRefCaches(); err != nil {
+		return fmt.Errorf("failed to preload reference caches: %w", err)
+	}
 
 	indexDropped := false
 	defer func() {
@@ -263,6 +390,11 @@ func (importer *companyDataImporter) Import(zipPath string, _ http.Header) error
 }
 
 func (importer *companyDataImporter) processCSV(f *zip.File) error {
+	startTime := time.Now()
+	if err := importer.ensureRefCaches(); err != nil {
+		return fmt.Errorf("failed to preload reference caches: %w", err)
+	}
+
 	r, err := f.Open()
 	if err != nil {
 		return fmt.Errorf("failed to open embedded file %s in zip: %w", f.Name, err)
@@ -342,6 +474,7 @@ func (importer *companyDataImporter) processCSV(f *zip.File) error {
 		<-producerDone
 	}()
 
+	recordsProcessed := 0
 	for batch := range batches {
 		if batch.err != nil {
 			return fmt.Errorf("error parsing line %d: %w", batch.lastLineNum, batch.err)
@@ -351,8 +484,10 @@ func (importer *companyDataImporter) processCSV(f *zip.File) error {
 			return fmt.Errorf("failed to insert company data batch at line %d: %w", batch.lastLineNum, err)
 		}
 		importer.recordsImported += len(batch.records)
+		recordsProcessed += len(batch.records)
 	}
 
+	importer.logElapsed(startTime, recordsProcessed)
 	return nil
 }
 
@@ -384,7 +519,6 @@ func (importer *companyDataImporter) insertBatch(batch []models.CompanyData, las
 	}()
 
 	for _, cd := range batch {
-		// Resolve reference IDs
 		catID, err := importer.getOrCreateRefID(tx, importer.companyCategories, "company_categories", "code", cd.CompanyCategory)
 		if err != nil {
 			return err
@@ -406,7 +540,6 @@ func (importer *companyDataImporter) insertBatch(batch []models.CompanyData, las
 			return err
 		}
 
-		// Parse nullable numeric fields
 		mortgagesCharges := parseNullableInt(cd.MortgagesNumCharges)
 		mortgagesOutstanding := parseNullableInt(cd.MortgagesNumOutstanding)
 		mortgagesPartSatisfied := parseNullableInt(cd.MortgagesNumPartSatisfied)
@@ -453,7 +586,7 @@ func (importer *companyDataImporter) insertBatch(batch []models.CompanyData, las
 
 		_, err = stmt.Exec(tuple...)
 		if err != nil {
-			return fmt.Errorf("failed to execute individual insert: %w", err)
+			return fmt.Errorf("failed to execute row insert: %w", err)
 		}
 	}
 
@@ -463,4 +596,25 @@ func (importer *companyDataImporter) insertBatch(batch []models.CompanyData, las
 
 	slog.Info("Inserted records", "lastLineNum", lastLineNum)
 	return nil
+}
+
+// parseNullableInt converts a string to *int, returning nil for empty strings.
+func parseNullableInt(s string) *int {
+	if s == "" {
+		return nil
+	}
+	n, err := strconv.Atoi(s)
+	if err != nil {
+		return nil
+	}
+	return &n
+}
+
+func (importer *companyDataImporter) logElapsed(startTime time.Time, totalRows int) {
+	elapsed := time.Since(startTime)
+	slog.Info("Import completed",
+		"totalRows", totalRows,
+		"elapsed", elapsed.String(),
+		"rowsPerSecond", float64(totalRows)/elapsed.Seconds(),
+	)
 }
